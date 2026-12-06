@@ -16,3 +16,8 @@ func GetSolver(day string) (Solver, error) {
 
 	return nil, fmt.Errorf("no solver for day %d", day)
 }
+
+type Point struct {
+	x int
+	y int
+}
