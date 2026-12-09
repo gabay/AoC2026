@@ -17,6 +17,12 @@ func GetSolver(day string) (Solver, error) {
 	return nil, fmt.Errorf("no solver for day %d", day)
 }
 
+func PanicOnErr(err error) {
+	if (err != nil) {
+		panic(err)
+	}
+}
+
 type Point struct {
 	x int
 	y int
