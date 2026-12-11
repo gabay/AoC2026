@@ -1,8 +1,8 @@
 package aoc2026
 
 import (
-	"container/list"
 	"fmt"
+	"math/bits"
 	"strings"
 )
 
@@ -114,192 +114,407 @@ func (d *Day9) ParseInput(data string) Mainboard {
 func (d *Day9) Solve1(data string) int {
 	mainboard := d.ParseInput(data)
 	mainboard.Fill1()
-	mainboard.Print()
+	// mainboard.Print()
 	return mainboard.Calculate()
 }
 
-func (m *Mainboard) Fill2(p *Point) bool {
-	if p == nil {
-		// no more empty cells - success
-		return true
-	}
+const (
+	dirU = 1 << 0
+	dirL = 1 << 1
+	dirD = 1 << 2
+	dirR = 1 << 3
+)
 
-	x, y := p.x, p.y
-	// fmt.Println(y, x)
-
-	for _, assignment := range "|-F7LJ" {
-		m.cells[y][x] = byte(assignment)
-		if !m.IsValid(y, x) {
-			// invalid - try next assignment
-			continue
-		}
-		changed := m.Fill1()
-		valid := true
-		for _, p := range changed {
-			if !m.IsValid(p.y, p.x) {
-				valid = false
-				break
-			}
-		}
-		if !valid {
-			m.Unset(changed)
-			continue
-		}
-		nextP := m.GetEmptyCell()
-		if nextP != nil && m.IsLoopClosed(y, x) {
-			// loop closed but there are more cells to fill - try next assignment
-			m.Unset(changed)
-			continue
-		}
-		if m.Fill2(nextP) {
-			// filling succeeded - report success
-			return true
-		}
-		m.Unset(changed)
-	}
-	// all assignments failed - report failure
-	m.cells[y][x] = '.'
-	return false
+var shapeChars = [6]byte{'|', '-', 'F', '7', 'L', 'J'}
+var shapeMasks = [6]uint8{
+	dirU | dirD, // |
+	dirL | dirR, // -
+	dirD | dirR, // F
+	dirL | dirD, // 7
+	dirU | dirR, // L
+	dirU | dirL, // J
 }
 
-func (m *Mainboard) IsValid(y, x int) bool {
-	// check that cell is connected in a valid way
-	upConn := strings.IndexByte("|F7.", m.Get(y-1, x)) != -1
-	upDis := strings.IndexByte("-LJ.#", m.Get(y-1, x)) != -1
-	leftConn := strings.IndexByte("-FL.", m.Get(y, x-1)) != -1
-	leftDis := strings.IndexByte("|7J.#", m.Get(y, x-1)) != -1
-	downConn := strings.IndexByte("|LJ.", m.Get(y+1, x)) != -1
-	downDis := strings.IndexByte("-F7.#", m.Get(y+1, x)) != -1
-	rightConn := strings.IndexByte("-7J.", m.Get(y, x+1)) != -1
-	rightDis := strings.IndexByte("|FL.#", m.Get(y, x+1)) != -1
-	switch m.cells[y][x] {
+func charToMask(ch byte) uint8 {
+	switch ch {
 	case '|':
-		return upConn && downConn && leftDis && rightDis
+		return dirU | dirD
 	case '-':
-		return leftConn && rightConn && upDis && downDis
+		return dirL | dirR
 	case 'F':
-		return downConn && rightConn && upDis && leftDis
+		return dirD | dirR
 	case '7':
-		return leftConn && downConn && upDis && rightDis
+		return dirL | dirD
 	case 'L':
-		return upConn && rightConn && downDis && leftDis
+		return dirU | dirR
 	case 'J':
-		return upConn && leftConn && downDis && rightDis
+		return dirU | dirL
 	default:
-		fmt.Println("ERROR: Unexpected cell value:", m.cells[y][x])
+		return 0
+	}
+}
+
+type dsuUndo struct {
+	child  int
+	parent int
+}
+
+type solver2 struct {
+	m               *Mainboard
+	h, w            int
+	totalTraceCells int
+	emptyCount      int
+	emptyCells      []int
+
+	parent    []int
+	compSize  []int
+	dsuStack  []dsuUndo
+	cellStack []int
+}
+
+func newSolver2(m *Mainboard) (*solver2, bool) {
+	h := len(m.cells)
+	w := len(m.cells[0])
+	n := h * w
+
+	s := &solver2{
+		m:         m,
+		h:         h,
+		w:         w,
+		parent:    make([]int, n),
+		compSize:  make([]int, n),
+		dsuStack:  make([]dsuUndo, 0, n),
+		cellStack: make([]int, 0, n),
+	}
+
+	for i := 0; i < n; i++ {
+		s.parent[i] = i
+		s.compSize[i] = 1
+	}
+
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			ch := m.cells[y][x]
+			if ch == '#' {
+				continue
+			}
+			s.totalTraceCells++
+			if ch == '.' {
+				s.emptyCount++
+				s.emptyCells = append(s.emptyCells, y*w+x)
+			}
+		}
+	}
+
+	// Build initial DSU components for already-placed traces
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			ch := m.cells[y][x]
+			if ch == '#' || ch == '.' {
+				continue
+			}
+			pm := charToMask(ch)
+			idx := y*w + x
+			if pm&dirR != 0 {
+				if x+1 >= w || m.cells[y][x+1] == '#' {
+					return nil, false
+				}
+				if m.cells[y][x+1] != '.' {
+					if charToMask(m.cells[y][x+1])&dirL == 0 {
+						return nil, false
+					}
+					if !s.union(idx, idx+1) {
+						if s.compSize[s.find(idx)] < s.totalTraceCells {
+							return nil, false
+						}
+					}
+				}
+			}
+			if pm&dirD != 0 {
+				if y+1 >= h || m.cells[y+1][x] == '#' {
+					return nil, false
+				}
+				if m.cells[y+1][x] != '.' {
+					if charToMask(m.cells[y+1][x])&dirU == 0 {
+						return nil, false
+					}
+					if !s.union(idx, idx+w) {
+						if s.compSize[s.find(idx)] < s.totalTraceCells {
+							return nil, false
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return s, true
+}
+
+func (s *solver2) find(x int) int {
+	for s.parent[x] != x {
+		x = s.parent[x]
+	}
+	return x
+}
+
+func (s *solver2) union(a, b int) bool {
+	ra, rb := s.find(a), s.find(b)
+	if ra == rb {
 		return false
 	}
-}
-
-func (m *Mainboard) GetEmptyCell() *Point {
-	for y, row := range m.cells {
-		for x, cell := range row {
-			if cell == '.' {
-				return &Point{x: x, y: y}
-			}
-		}
+	if s.compSize[ra] < s.compSize[rb] {
+		ra, rb = rb, ra
 	}
-	return nil
-}
-
-func (m *Mainboard) Unset(points []Point) {
-	for _, p := range points {
-		m.cells[p.y][p.x] = '.'
-	}
-}
-func (m *Mainboard) IsLoopClosed(y, x int) bool {
-	open := list.New()
-	open.PushBack(Point{x: x, y: y})
-	loopPoints := make(map[Point]bool)
-	for open.Len() > 0 {
-		element := open.Front()
-		open.Remove(element)
-		p, _ := element.Value.(Point)
-		if !loopPoints[p] {
-			loopPoints[p] = true
-			switch m.cells[p.y][p.x] {
-			case '|':
-				open.PushBack(Point{x: p.x, y: p.y - 1})
-				open.PushBack(Point{x: p.x, y: p.y + 1})
-			case '-':
-				open.PushBack(Point{x: p.x - 1, y: p.y})
-				open.PushBack(Point{x: p.x + 1, y: p.y})
-			case 'F':
-				open.PushBack(Point{x: p.x, y: p.y + 1})
-				open.PushBack(Point{x: p.x + 1, y: p.y})
-			case '7':
-				open.PushBack(Point{x: p.x, y: p.y + 1})
-				open.PushBack(Point{x: p.x - 1, y: p.y})
-			case 'L':
-				open.PushBack(Point{x: p.x, y: p.y - 1})
-				open.PushBack(Point{x: p.x + 1, y: p.y})
-			case 'J':
-				open.PushBack(Point{x: p.x, y: p.y - 1})
-				open.PushBack(Point{x: p.x - 1, y: p.y})
-			case '.':
-				// loop is open
-				return false
-			default:
-				panic("Unknown cell value")
-			}
-		}
-	}
-	// loop is closed
+	s.dsuStack = append(s.dsuStack, dsuUndo{child: rb, parent: ra})
+	s.parent[rb] = ra
+	s.compSize[ra] += s.compSize[rb]
 	return true
 }
 
-// func (m *Mainboard) IsOneLoop() bool {
-// 	relevantPoints := []Point{}
-// 	for y, row := range m.cells {
-// 		for x, cell := range row {
-// 			if strings.IndexByte("|-F7LJ", cell) != -1 {
-// 				relevantPoints = append(relevantPoints, Point{x: x, y: y})
-// 			}
-// 		}
-// 	}
-//
-// 	open := list.New()
-// 	open.PushBack(relevantPoints[0])
-// 	loopPoints := make(map[Point]bool)
-// 	for open.Len() > 0 {
-// 		element := open.Front()
-// 		open.Remove(element)
-// 		p, _ := element.Value.(Point)
-// 		if !loopPoints[p] {
-// 			loopPoints[p] = true
-// 			switch m.cells[p.y][p.x] {
-// 			case '|':
-// 				open.PushBack(Point{x: p.x, y: p.y - 1})
-// 				open.PushBack(Point{x: p.x, y: p.y + 1})
-// 			case '-':
-// 				open.PushBack(Point{x: p.x - 1, y: p.y})
-// 				open.PushBack(Point{x: p.x + 1, y: p.y})
-// 			case 'F':
-// 				open.PushBack(Point{x: p.x, y: p.y + 1})
-// 				open.PushBack(Point{x: p.x + 1, y: p.y})
-// 			case '7':
-// 				open.PushBack(Point{x: p.x, y: p.y + 1})
-// 				open.PushBack(Point{x: p.x - 1, y: p.y})
-// 			case 'L':
-// 				open.PushBack(Point{x: p.x, y: p.y - 1})
-// 				open.PushBack(Point{x: p.x + 1, y: p.y})
-// 			case 'J':
-// 				open.PushBack(Point{x: p.x, y: p.y - 1})
-// 				open.PushBack(Point{x: p.x - 1, y: p.y})
-// 			default:
-// 				panic("Unknown cell value")
-// 			}
-// 		}
-// 	}
-// 	return len(loopPoints) == len(relevantPoints)
-// }
+func (s *solver2) rollback(cellMark, dsuMark int) {
+	for len(s.cellStack) > cellMark {
+		idx := s.cellStack[len(s.cellStack)-1]
+		s.cellStack = s.cellStack[:len(s.cellStack)-1]
+		s.m.cells[idx/s.w][idx%s.w] = '.'
+		s.emptyCount++
+	}
+	for len(s.dsuStack) > dsuMark {
+		u := s.dsuStack[len(s.dsuStack)-1]
+		s.dsuStack = s.dsuStack[:len(s.dsuStack)-1]
+		s.compSize[u.parent] -= s.compSize[u.child]
+		s.parent[u.child] = u.child
+	}
+}
+
+func (s *solver2) validMask(y, x int) (candMask uint8, connCount int) {
+	var mustConn, mustDis uint8
+	var nb [4]int
+	var nbTrace [4]bool
+
+	// U
+	if y == 0 || s.m.cells[y-1][x] == '#' {
+		mustDis |= dirU
+	} else if ch := s.m.cells[y-1][x]; ch != '.' {
+		if charToMask(ch)&dirD != 0 {
+			mustConn |= dirU
+			nb[0] = (y-1)*s.w + x
+			nbTrace[0] = true
+		} else {
+			mustDis |= dirU
+		}
+	}
+	// L
+	if x == 0 || s.m.cells[y][x-1] == '#' {
+		mustDis |= dirL
+	} else if ch := s.m.cells[y][x-1]; ch != '.' {
+		if charToMask(ch)&dirR != 0 {
+			mustConn |= dirL
+			nb[1] = y*s.w + (x - 1)
+			nbTrace[1] = true
+		} else {
+			mustDis |= dirL
+		}
+	}
+	// D
+	if y+1 >= s.h || s.m.cells[y+1][x] == '#' {
+		mustDis |= dirD
+	} else if ch := s.m.cells[y+1][x]; ch != '.' {
+		if charToMask(ch)&dirU != 0 {
+			mustConn |= dirD
+			nb[2] = (y+1)*s.w + x
+			nbTrace[2] = true
+		} else {
+			mustDis |= dirD
+		}
+	}
+	// R
+	if x+1 >= s.w || s.m.cells[y][x+1] == '#' {
+		mustDis |= dirR
+	} else if ch := s.m.cells[y][x+1]; ch != '.' {
+		if charToMask(ch)&dirL != 0 {
+			mustConn |= dirR
+			nb[3] = y*s.w + (x + 1)
+			nbTrace[3] = true
+		} else {
+			mustDis |= dirR
+		}
+	}
+
+	connCount = bits.OnesCount8(mustConn)
+	for i, pm := range shapeMasks {
+		if (pm&mustConn) != mustConn || (pm&mustDis) != 0 {
+			continue
+		}
+		// Check if this shape would close a premature loop
+		var roots [2]int
+		rCount := 0
+		for d := 0; d < 4; d++ {
+			if pm&(1<<d) != 0 && nbTrace[d] {
+				roots[rCount] = s.find(nb[d])
+				rCount++
+			}
+		}
+		if rCount == 2 && roots[0] == roots[1] {
+			if s.compSize[roots[0]]+1 < s.totalTraceCells {
+				continue
+			}
+		}
+		candMask |= 1 << i
+	}
+	return candMask, connCount
+}
+
+func (s *solver2) placeAndPropagate(startIdx int, shapeIdx int) bool {
+	queue := []int{}
+
+	assign := func(idx, si int) bool {
+		y, x := idx/s.w, idx%s.w
+		s.m.cells[y][x] = shapeChars[si]
+		s.cellStack = append(s.cellStack, idx)
+		s.emptyCount--
+
+		pm := shapeMasks[si]
+		if pm&dirU != 0 && y > 0 {
+			if ch := s.m.cells[y-1][x]; ch == '.' {
+				queue = append(queue, idx-s.w)
+			} else if ch != '#' {
+				if !s.union(idx, idx-s.w) && s.compSize[s.find(idx)] < s.totalTraceCells {
+					return false
+				}
+			}
+		} else if y > 0 && s.m.cells[y-1][x] == '.' {
+			queue = append(queue, idx-s.w)
+		}
+
+		if pm&dirL != 0 && x > 0 {
+			if ch := s.m.cells[y][x-1]; ch == '.' {
+				queue = append(queue, idx-1)
+			} else if ch != '#' {
+				if !s.union(idx, idx-1) && s.compSize[s.find(idx)] < s.totalTraceCells {
+					return false
+				}
+			}
+		} else if x > 0 && s.m.cells[y][x-1] == '.' {
+			queue = append(queue, idx-1)
+		}
+
+		if pm&dirD != 0 && y+1 < s.h {
+			if ch := s.m.cells[y+1][x]; ch == '.' {
+				queue = append(queue, idx+s.w)
+			} else if ch != '#' {
+				if !s.union(idx, idx+s.w) && s.compSize[s.find(idx)] < s.totalTraceCells {
+					return false
+				}
+			}
+		} else if y+1 < s.h && s.m.cells[y+1][x] == '.' {
+			queue = append(queue, idx+s.w)
+		}
+
+		if pm&dirR != 0 && x+1 < s.w {
+			if ch := s.m.cells[y][x+1]; ch == '.' {
+				queue = append(queue, idx+1)
+			} else if ch != '#' {
+				if !s.union(idx, idx+1) && s.compSize[s.find(idx)] < s.totalTraceCells {
+					return false
+				}
+			}
+		} else if x+1 < s.w && s.m.cells[y][x+1] == '.' {
+			queue = append(queue, idx+1)
+		}
+
+		return true
+	}
+
+	if startIdx >= 0 {
+		if !assign(startIdx, shapeIdx) {
+			return false
+		}
+	} else {
+		// Initial propagation over all empty cells
+		for _, idx := range s.emptyCells {
+			queue = append(queue, idx)
+		}
+	}
+
+	for len(queue) > 0 {
+		idx := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		y, x := idx/s.w, idx%s.w
+		if s.m.cells[y][x] != '.' {
+			continue
+		}
+		mask, _ := s.validMask(y, x)
+		cnt := bits.OnesCount8(mask)
+		if cnt == 0 {
+			return false
+		}
+		if cnt == 1 {
+			si := bits.TrailingZeros8(mask)
+			if !assign(idx, si) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *solver2) search() bool {
+	if s.emptyCount == 0 {
+		return true
+	}
+
+	bestIdx := -1
+	var bestMask uint8
+	bestCnt := 7
+	bestConn := -1
+
+	for _, idx := range s.emptyCells {
+		y, x := idx/s.w, idx%s.w
+		if s.m.cells[y][x] != '.' {
+			continue
+		}
+		mask, conn := s.validMask(y, x)
+		cnt := bits.OnesCount8(mask)
+		if cnt == 0 {
+			return false
+		}
+		if cnt < bestCnt || (cnt == bestCnt && conn > bestConn) {
+			bestIdx = idx
+			bestMask = mask
+			bestCnt = cnt
+			bestConn = conn
+			if cnt == 1 {
+				break
+			}
+		}
+	}
+
+	if bestIdx == -1 {
+		return true
+	}
+
+	for si := 0; si < 6; si++ {
+		if bestMask&(1<<si) == 0 {
+			continue
+		}
+		cellMark := len(s.cellStack)
+		dsuMark := len(s.dsuStack)
+		if s.placeAndPropagate(bestIdx, si) && s.search() {
+			return true
+		}
+		s.rollback(cellMark, dsuMark)
+	}
+	return false
+}
 
 func (d *Day9) Solve2(data string) int {
 	mainboard := d.ParseInput(data)
 	mainboard.Fill1()
-	if !mainboard.Fill2(mainboard.GetEmptyCell()) {
+	s, ok := newSolver2(&mainboard)
+	if !ok || !s.placeAndPropagate(-1, 0) || !s.search() {
 		panic("No solution")
 	}
-	mainboard.Print()
+	// mainboard.Print()
 	return mainboard.Calculate()
 }
